@@ -7,6 +7,16 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- **System Info loads in well under a second instead of roughly eight.** `/admin/system-info` collected everything it displays synchronously before returning a byte, and three of those steps dominated: `kast doctor --check-updates --json` (5.8s, network-bound, with a 30s timeout), `kast -ls` (1.1s), and `psutil.cpu_percent(interval=1)` — a literal one-second sleep to sample a single number. Worse, the KAST CLI data they produced sits in an accordion that renders collapsed, so the wait bought a panel the admin had to click to see, and an unreachable upstream could stall the whole page for half a minute with no feedback. The CPU figure is now sampled non-blocking (the sampler is primed once per worker so the first view still reports a real number rather than psutil's meaningless initial `0.0`), and the entire KAST CLI panel — version, plugin table and external tool updates — is fetched after render from the new `GET /admin/system-info/kast`, filling in behind a spinner along with its header badge. Measured end to end in the test environment: page load 8.3s to 0.5s, with the lazy panel complete at 2.0s warm. The panel markup moved to `admin/_kast_cli_section.html` and `admin/_kast_cli_badge.html` and is rendered by Jinja on both paths, so there is still one source of truth for it.
+
+- **External tool-update results are cached between views.** The check reports upstream release versions, which move on the order of weeks, so re-running it on every System Info view was pure waste. Results are now cached for six hours at `<results-dir>/../cache/kast_tool_updates.json` (written tmp + `rename(2)` so a concurrent worker never reads a partial file), keyed on the kast version so an upgrade invalidates the cache. The panel states when a result is cached and how old it is, and a **Check again** button re-runs the check on demand; that refresh is audited as `system_info_tool_updates_refreshed`. Set `KAST_TOOL_UPDATE_CACHE_SECONDS` to change the lifetime, or to `0` to disable caching. A missing, corrupt, truncated or stale cache file is treated as a miss and simply re-runs the check.
+
+- **Slow navigation links now acknowledge the click.** Links marked `data-loading` swap their icon for a spinner and ignore repeat clicks while the next page loads, so a click registers immediately instead of leaving the old page looking inert. Applied to the three System Info entry points (admin dashboard, admin sidebar, navbar dropdown). Modified clicks and `target=_blank` are left alone, since those open elsewhere and the spinner would never clear, and the pending state is reset on back/forward including bfcache restores.
+
 ## [2.1.0] — 2026-11-18
 
 ### Security

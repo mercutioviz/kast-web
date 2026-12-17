@@ -1,5 +1,52 @@
 // Main JavaScript for KAST Web
 
+// Navigation links marked [data-loading] swap their icon for a spinner on click.
+// Used for pages that take a noticeable moment to render server-side, so the
+// click registers immediately instead of leaving the old page looking inert.
+(function () {
+    var PENDING_CLASS = 'kw-nav-pending';
+
+    function restore(el) {
+        if (!el.classList.contains(PENDING_CLASS)) return;
+        el.classList.remove(PENDING_CLASS, 'disabled');
+        el.removeAttribute('aria-busy');
+        if (el.dataset.loadingOriginal !== undefined) {
+            el.innerHTML = el.dataset.loadingOriginal;
+            delete el.dataset.loadingOriginal;
+        }
+    }
+
+    document.addEventListener('click', function (e) {
+        if (!e.target || typeof e.target.closest !== 'function') return;
+        var el = e.target.closest('[data-loading]');
+        if (!el) return;
+
+        // Already pending: swallow repeat clicks.
+        if (el.classList.contains(PENDING_CLASS)) {
+            e.preventDefault();
+            return;
+        }
+
+        // Modified clicks and target=_blank open elsewhere; this page stays put,
+        // so a spinner here would never be cleared.
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        if (el.target && el.target !== '_self') return;
+
+        el.dataset.loadingOriginal = el.innerHTML;
+        el.classList.add(PENDING_CLASS, 'disabled');
+        el.setAttribute('aria-busy', 'true');
+        el.innerHTML =
+            '<span class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span>' +
+            (el.dataset.loading || 'Loading...');
+    });
+
+    // Restore on back/forward, including restores from the bfcache, so a
+    // returning user does not find a permanently spinning button.
+    window.addEventListener('pageshow', function () {
+        document.querySelectorAll('.' + PENDING_CLASS).forEach(restore);
+    });
+}());
+
 document.addEventListener('DOMContentLoaded', function() {
     // Auto-dismiss alerts: 10s for warnings, never for errors, 5s for everything else
     const alerts = document.querySelectorAll('.alert:not(.alert-permanent)');

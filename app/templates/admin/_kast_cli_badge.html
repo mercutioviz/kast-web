@@ -1,0 +1,8 @@
+{# Header badge for the KAST CLI accordion. Rendered standalone by
+   admin.system_info_kast and injected after the lazy fetch. #}
+{% if kast_cli and kast_cli.tool_updates and kast_cli.tool_updates.available and kast_cli.tool_updates.updates_available %}
+<span class="badge bg-warning-subtle text-warning-emphasis ms-2 border border-warning-subtle" title="External tool updates available">
+    <i class="bi bi-exclamation-triangle"></i>
+    {{ kast_cli.tool_updates.updates_available }} tool update{{ 's' if kast_cli.tool_updates.updates_available != 1 else '' }} available
+</span>
+{% endif %}

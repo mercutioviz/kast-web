@@ -23,6 +23,23 @@ import re
 bp = Blueprint('admin', __name__, url_prefix='/admin')
 
 
+def _prime_cpu_sampler():
+    """Prime psutil's per-process CPU sampler.
+
+    psutil.cpu_percent(interval=None) measures use since the previous call and
+    returns a meaningless 0.0 the very first time it runs in a process. Calling
+    it once at import means the first System Info request in a worker reports a
+    real figure (use since worker start) instead of a blocking 1-second sample.
+    """
+    try:
+        psutil.cpu_percent(interval=None)
+    except Exception:
+        pass
+
+
+_prime_cpu_sampler()
+
+
 def admin_required(f):
     """Decorator to require admin role"""
     @wraps(f)
@@ -771,10 +788,99 @@ def _parse_kast_version(version_string):
     return tuple(int(p) for p in match.groups())
 
 
-def get_kast_external_tool_updates(kast_path, kast_version_string, results_dir):
+# External tool-update results describe upstream releases, which move on the
+# order of weeks. Re-running the (network-bound, ~6s) check on every System Info
+# view is pure waste, so the result is cached on disk between views.
+TOOL_UPDATE_CACHE_FILENAME = 'kast_tool_updates.json'
+TOOL_UPDATE_CACHE_DEFAULT_TTL = 6 * 60 * 60  # 6 hours
+
+
+def _tool_update_cache_ttl():
+    """Cache lifetime in seconds. 0 or negative disables the cache."""
+    try:
+        return int(os.environ.get('KAST_TOOL_UPDATE_CACHE_SECONDS',
+                                  TOOL_UPDATE_CACHE_DEFAULT_TTL))
+    except (TypeError, ValueError):
+        return TOOL_UPDATE_CACHE_DEFAULT_TTL
+
+
+def _tool_update_cache_path(results_dir):
+    """Cache file path: a `cache/` dir alongside the results dir."""
+    return os.path.join(os.path.dirname(os.path.abspath(results_dir)),
+                        'cache', TOOL_UPDATE_CACHE_FILENAME)
+
+
+def _read_tool_update_cache(results_dir, kast_version_string):
+    """Return a cached payload if it is fresh and matches this kast build.
+
+    Returns None on any miss. Never raises: a broken cache must not break the
+    page, it just means we re-run the check.
+    """
+    ttl = _tool_update_cache_ttl()
+    if ttl <= 0:
+        return None
+    try:
+        with open(_tool_update_cache_path(results_dir), 'r') as fh:
+            entry = json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+    # A kast upgrade can change the tool set, so treat it as a cache miss.
+    if entry.get('kast_version') != (kast_version_string or ''):
+        return None
+
+    try:
+        cached_at = datetime.fromisoformat(entry['cached_at'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    age = (datetime.utcnow() - cached_at).total_seconds()
+    if age < 0 or age > ttl:
+        return None
+
+    payload = entry.get('payload')
+    if not isinstance(payload, dict):
+        return None
+
+    payload = dict(payload)
+    payload['cached'] = True
+    payload['cache_age_seconds'] = int(age)
+    return payload
+
+
+def _write_tool_update_cache(results_dir, kast_version_string, payload):
+    """Persist a tool-update payload. Best effort; never raises.
+
+    Written via tmp + rename so a concurrent worker never reads a half-written
+    file (the same reason the kast contract requires atomic writes).
+    """
+    if _tool_update_cache_ttl() <= 0:
+        return
+    path = _tool_update_cache_path(results_dir)
+    tmp_path = f'{path}.tmp'
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp_path, 'w') as fh:
+            json.dump({
+                'cached_at': datetime.utcnow().isoformat(),
+                'kast_version': kast_version_string or '',
+                'payload': payload,
+            }, fh)
+        os.replace(tmp_path, path)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def get_kast_external_tool_updates(kast_path, kast_version_string, results_dir,
+                                   force_refresh=False):
     """Run `kast doctor --check-updates --json` and extract the External Tool Updates section.
 
     Requires kast >= 3.0.20. Returns a structured dict, never raises.
+
+    The result is cached on disk (see _tool_update_cache_ttl); pass
+    force_refresh=True to bypass the cache and re-run the check.
     """
     import subprocess
 
@@ -786,6 +892,11 @@ def get_kast_external_tool_updates(kast_path, kast_version_string, results_dir):
             'reason': f'requires kast >= {".".join(str(p) for p in min_version)} '
                       f'(found {kast_version_string or "unknown"})'
         }
+
+    if not force_refresh:
+        cached = _read_tool_update_cache(results_dir, kast_version_string)
+        if cached is not None:
+            return cached
 
     try:
         result = subprocess.run(
@@ -840,7 +951,7 @@ def get_kast_external_tool_updates(kast_path, kast_version_string, results_dir):
     ok_count = sum(1 for t in tools if t['status'] == 'ok')
     fail_count = sum(1 for t in tools if t['status'] == 'fail')
 
-    return {
+    payload = {
         'available': True,
         'checked_at': datetime.utcnow().isoformat(timespec='seconds') + 'Z',
         'tools': tools,
@@ -848,6 +959,59 @@ def get_kast_external_tool_updates(kast_path, kast_version_string, results_dir):
         'ok_count': ok_count,
         'fail_count': fail_count,
     }
+
+    _write_tool_update_cache(results_dir, kast_version_string, payload)
+
+    payload['cached'] = False
+    return payload
+
+
+def get_kast_cli_info(force_refresh=False):
+    """Collect KAST CLI version, plugin list and external tool-update status.
+
+    Runs three external commands (~7s cold) and is therefore loaded lazily by
+    the System Info page rather than inline in the page request. See
+    admin.system_info_kast.
+    """
+    import subprocess
+
+    try:
+        kast_path = os.environ.get('KAST_CLI_PATH', '/usr/local/bin/kast')
+        if not os.path.exists(kast_path):
+            return {'path': kast_path, 'exists': False}
+
+        result = subprocess.run(
+            [kast_path, '--version'],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+        version = result.stdout.strip() if result.returncode == 0 else 'Unknown'
+
+        # Parse plugins using helper function (returns tuple: plugins, error)
+        plugins, parse_error = parse_kast_plugins(kast_path)
+
+        info = {
+            'path': kast_path,
+            'exists': True,
+            'version': version,
+            'plugin_count': len(plugins),
+            'plugins': plugins
+        }
+
+        # Add error if plugin parsing failed
+        if parse_error:
+            info['plugin_error'] = parse_error
+
+        # External tool update status (kast >= 3.0.20)
+        results_dir = os.environ.get('KAST_RESULTS_DIR', '/var/lib/kast-web/results')
+        info['tool_updates'] = get_kast_external_tool_updates(
+            kast_path, version, results_dir, force_refresh=force_refresh
+        )
+
+        return info
+    except Exception as e:
+        return {'error': str(e)}
 
 
 @bp.route('/system-info')
@@ -923,46 +1087,6 @@ def system_info():
         except Exception as e:
             return False, str(e)
     
-    def get_kast_cli_info():
-        """Get KAST CLI version and info"""
-        try:
-            kast_path = os.environ.get('KAST_CLI_PATH', '/usr/local/bin/kast')
-            if os.path.exists(kast_path):
-                result = subprocess.run(
-                    [kast_path, '--version'],
-                    capture_output=True,
-                    text=True,
-                    timeout=5
-                )
-                version = result.stdout.strip() if result.returncode == 0 else 'Unknown'
-                
-                # Parse plugins using helper function (returns tuple: plugins, error)
-                plugins, parse_error = parse_kast_plugins(kast_path)
-                
-                info = {
-                    'path': kast_path,
-                    'exists': True,
-                    'version': version,
-                    'plugin_count': len(plugins),
-                    'plugins': plugins
-                }
-
-                # Add error if plugin parsing failed
-                if parse_error:
-                    info['plugin_error'] = parse_error
-
-                # External tool update status (kast >= 3.0.20)
-                results_dir = os.environ.get('KAST_RESULTS_DIR', '/var/lib/kast-web/results')
-                info['tool_updates'] = get_kast_external_tool_updates(
-                    kast_path, version, results_dir
-                )
-
-                return info
-            else:
-                return {'path': kast_path, 'exists': False}
-        except Exception as e:
-            return {'error': str(e)}
-    
     # Collect system information
     info = {}
     
@@ -990,8 +1114,12 @@ def system_info():
     # Get CPU and memory info
     try:
         info['system']['cpu_count'] = psutil.cpu_count()
-        info['system']['cpu_percent'] = psutil.cpu_percent(interval=1)
-        
+        # interval=None is non-blocking: it reports CPU use since the previous
+        # call in this process rather than sleeping for a sampling window.
+        # The sampler is primed at import (see _prime_cpu_sampler), so the
+        # first request in a worker still gets a real reading.
+        info['system']['cpu_percent'] = psutil.cpu_percent(interval=None)
+
         mem = psutil.virtual_memory()
         info['system']['memory'] = {
             'total': round(mem.total / (1024**3), 2),  # GB
@@ -1079,9 +1207,10 @@ def system_info():
         }
     }
     
-    # KAST CLI Information
-    info['kast_cli'] = get_kast_cli_info()
-    
+    # KAST CLI Information is fetched lazily by the page (admin.system_info_kast)
+    # because it shells out to kast three times, which dominated page load.
+    info['kast_cli'] = None
+
     # Cloud Tools Information (only if cloud configs exist)
     has_cloud_configs = ZapConfiguration.query.filter_by(execution_mode='cloud').count() > 0
     if has_cloud_configs:
@@ -1123,6 +1252,37 @@ def system_info():
     )
     
     return render_template('admin/system_info.html', info=info)
+
+
+@bp.route('/system-info/kast')
+@login_required
+@admin_required
+def system_info_kast():
+    """Lazy-loaded KAST CLI panel for the System Info page.
+
+    Returns the rendered accordion body and header badge as JSON so the markup
+    stays in one place (the Jinja partials) instead of being rebuilt in JS.
+
+    `?refresh=1` bypasses the external tool-update cache. The page view itself
+    is audited by admin.system_info; only the deliberate refresh is logged here,
+    so ordinary page loads do not flood the audit log.
+    """
+    force_refresh = request.args.get('refresh') == '1'
+
+    kast_cli = get_kast_cli_info(force_refresh=force_refresh)
+
+    if force_refresh:
+        AuditLog.log(
+            user_id=current_user.id,
+            action='system_info_tool_updates_refreshed',
+            resource_type='system',
+            details=f'External tool-update check re-run by {current_user.username}'
+        )
+
+    return jsonify({
+        'body_html': render_template('admin/_kast_cli_section.html', kast_cli=kast_cli),
+        'badge_html': render_template('admin/_kast_cli_badge.html', kast_cli=kast_cli),
+    })
 
 
 @bp.route('/system-info/export')

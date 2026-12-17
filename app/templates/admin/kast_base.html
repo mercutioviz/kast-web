@@ -190,7 +190,8 @@
                 </a>
             </li>
             <li class="nav-item">
-                <a class="nav-link {% if request.endpoint == 'admin.system_info' %}active{% endif %}" href="{{ url_for('admin.system_info') }}">
+                <a class="nav-link {% if request.endpoint == 'admin.system_info' %}active{% endif %}" href="{{ url_for('admin.system_info') }}"
+                   data-loading="Loading...">
                     <i class="bi bi-info-circle"></i> System Info
                 </a>
             </li>
