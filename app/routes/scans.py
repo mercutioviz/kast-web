@@ -183,10 +183,15 @@ def detail(scan_id):
         plugin_list = []
     
     # Get plugin types to filter based on scan mode
-    from app.utils import get_available_plugins
+    from app.utils import get_available_plugins, read_kast_info_plugin_statuses
     all_plugins = get_available_plugins()
     plugin_types = {name: ptype for name, _, ptype in all_plugins}
-    
+
+    # Terminal statuses kast reported for plugins that produced no output files
+    # (e.g. "unavailable" when the plugin's tool is missing). Used only as a
+    # fallback below, so file presence stays the source of truth.
+    kast_info_statuses = read_kast_info_plugin_statuses(output_dir)
+
     # Check status for each plugin
     for plugin in plugin_list:
         # Filter based on scan mode
@@ -224,8 +229,12 @@ def detail(scan_id):
                 plugin_data['status'] = 'in_progress'
                 if plugin in db_results:
                     plugin_data['started_at'] = db_results[plugin].started_at
+            elif plugin in kast_info_statuses:
+                # No output files, but kast finished and recorded why this
+                # plugin produced nothing (unavailable / failed / skipped).
+                plugin_data['status'] = kast_info_statuses[plugin]
             # else: status remains 'pending'
-        
+
         plugin_statuses.append(plugin_data)
     
     # Check if HTML report exists, and whether it has an embedded AI summary section.

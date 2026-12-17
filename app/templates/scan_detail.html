@@ -148,9 +148,15 @@ function updatePluginResults(results, relatedSitesProgress, katanaProgress) {
         } else if (result.status === 'success') {
             statusBadge = 'bg-success';
             statusText = 'Success';
-        } else if (result.status === 'fail') {
+        } else if (result.status === 'fail' || result.status === 'failed') {
             statusBadge = 'bg-danger';
             statusText = 'Failed';
+        } else if (result.status === 'unavailable') {
+            statusBadge = 'bg-warning text-dark';
+            statusText = 'Unavailable';
+        } else if (result.status === 'skipped') {
+            statusBadge = 'bg-secondary';
+            statusText = 'Skipped';
         }
         
         const executedTime = result.executed_at ? new Date(result.executed_at).toLocaleTimeString() : 'N/A';
@@ -703,8 +709,13 @@ document.addEventListener('DOMContentLoaded', function() {
                                             <span class="badge bg-secondary">Pending</span>
                                         {% elif status == 'success' %}
                                             <span class="badge bg-success">Success</span>
-                                        {% elif status == 'fail' %}
+                                        {% elif status == 'fail' or status == 'failed' %}
                                             <span class="badge bg-danger">Failed</span>
+                                        {% elif status == 'unavailable' %}
+                                            <span class="badge bg-warning text-dark"
+                                                  title="kast reported this plugin's tool was not available on the scan host">Unavailable</span>
+                                        {% elif status == 'skipped' %}
+                                            <span class="badge bg-secondary">Skipped</span>
                                         {% else %}
                                             <span class="badge bg-secondary">{{ status }}</span>
                                         {% endif %}

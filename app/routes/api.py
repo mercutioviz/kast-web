@@ -160,6 +160,14 @@ def get_scan_status(scan_id):
         logger.debug("No plugins configured and no output directory - empty plugin list")
         plugin_list = []
     
+    # Terminal statuses kast reported for plugins that produced no output files
+    # (e.g. "unavailable" when the plugin's tool is missing from PATH). Only
+    # consulted when no files are present, so file presence stays authoritative.
+    from app.utils import read_kast_info_plugin_statuses
+    kast_info_statuses = read_kast_info_plugin_statuses(output_dir)
+    if kast_info_statuses:
+        logger.debug(f"kast_info.json terminal statuses: {kast_info_statuses}")
+
     # Check status for each plugin
     logger.debug(f"Checking status for {len(plugin_list)} plugins...")
     for plugin in plugin_list:
@@ -214,6 +222,13 @@ def get_scan_status(scan_id):
                     logger.debug(f"  Status: IN_PROGRESS (ZAP progress file found)")
                 else:
                     logger.debug(f"  Status: IN_PROGRESS (found intermediate files)")
+            elif plugin in kast_info_statuses:
+                # No output files, but kast finished and recorded why this
+                # plugin produced nothing (unavailable / failed / skipped).
+                plugin_status['status'] = kast_info_statuses[plugin]
+                logger.debug(
+                    f"  Status: {plugin_status['status'].upper()} (from kast_info.json)"
+                )
             else:
                 # Status remains 'pending'
                 logger.debug(f"  Status: PENDING (no files found)")

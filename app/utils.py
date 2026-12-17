@@ -860,6 +860,72 @@ def extract_plugin_name_from_file(json_file_path):
         return file_path.stem
 
 
+# Map the per-plugin "status" values kast records in kast_info.json onto the
+# status vocabulary the scan detail UI understands. Only terminal, non-success
+# dispositions are mapped: a successful plugin always leaves a _processed.json
+# behind, and file presence stays the source of truth for those.
+KAST_INFO_STATUS_MAP = {
+    'unavailable': 'unavailable',
+    'fail': 'failed',
+    'failed': 'failed',
+    'error': 'failed',
+    'skipped': 'skipped',
+}
+
+
+def read_kast_info_plugin_statuses(output_dir):
+    """
+    Read per-plugin terminal statuses from a scan's kast_info.json.
+
+    kast writes kast_info.json once the run finishes. It records a status for
+    every plugin it was asked to run, including those that produced no output
+    files at all (for example status "unavailable" when the plugin's underlying
+    tool is missing from PATH). Without this, such plugins are indistinguishable
+    from "not started yet" and the UI shows them as Pending forever.
+
+    Reading kast_info.json is read-only use of a frozen-contract filename; it
+    does not change anything kast-web writes.
+
+    Args:
+        output_dir: Path (or str) to the scan output directory, or None
+
+    Returns:
+        dict: {plugin_name: status} for plugins with a terminal non-success
+              status. Empty dict if the file is absent, unreadable, or malformed
+              (the scan may still be running, in which case the file is not
+              written yet).
+    """
+    if not output_dir:
+        return {}
+
+    info_path = Path(output_dir) / 'kast_info.json'
+    try:
+        with open(info_path, 'r', encoding='utf-8') as f:
+            info = json.load(f)
+    except (FileNotFoundError, NotADirectoryError):
+        # Scan still running, or no output directory yet. Not an error.
+        return {}
+    except (OSError, ValueError) as exc:
+        current_app.logger.warning(
+            f'Could not read plugin statuses from {info_path}: {exc}'
+        )
+        return {}
+
+    statuses = {}
+    for entry in (info.get('plugins') or []):
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get('plugin_name')
+        raw_status = (entry.get('status') or '').strip().lower()
+        if not name:
+            continue
+        mapped = KAST_INFO_STATUS_MAP.get(raw_status)
+        if mapped:
+            statuses[name] = mapped
+
+    return statuses
+
+
 # ============================================================================
 # KAST RESULTS DIRECTORY MANAGEMENT
 # ============================================================================
